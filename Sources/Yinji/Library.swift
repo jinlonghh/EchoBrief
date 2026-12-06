@@ -4,15 +4,17 @@ import SQLite3
 
 struct Recording: Identifiable, Equatable, Sendable {
     let id: String
-    let url: URL
+    let url: URL?
     let title: String
     let date: Date
     let size: Int
     let modified: Date
+    let fileIdentity: String?
+    let isFromWatch: Bool
 
-    // A rename retains the cached notes. Replacing or trimming the audio invalidates them.
+    // Keep existing notes attached to the audio file across renames and library metadata changes.
     var revision: String {
-        let identity = "\(id)|\(modified.timeIntervalSinceReferenceDate)|\(size)"
+        let identity = "\(fileIdentity ?? id)|\(modified.timeIntervalSinceReferenceDate)|\(size)"
         return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
@@ -21,67 +23,101 @@ enum Library {
     static let voiceMemos = FileManager.default.homeDirectoryForCurrentUser
         .appending(path: "Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings")
     static let formats: Set<String> = ["m4a", "mp3", "wav", "aif", "aiff", "aac", "caf", "flac"]
+
     static func scan(_ folder: URL, voiceMemos: Bool) throws -> [Recording] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
                                          .creationDateKey, .contentModificationDateKey]
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys),
                                                                 options: [.skipsHiddenFiles])
-        let metadata = voiceMemos ? memoMetadata(in: folder) : [:]
-        return files.compactMap { url -> Recording? in
-            guard formats.contains(url.pathExtension.lowercased()),
-                  let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true,
-                  info.isSymbolicLink != true else { return nil }
-            let memo = metadata[url.lastPathComponent]
-            if memo?.deleted == true { return nil }
-            let created = info.creationDate ?? .distantPast
-            let modified = info.contentModificationDate ?? created
-            var statInfo = stat()
-            let id = stat(url.path, &statInfo) == 0
-                ? "\(statInfo.st_dev)-\(statInfo.st_ino)-\(created.timeIntervalSinceReferenceDate)" : url.path
-            return Recording(id: id, url: url, title: memo?.title ?? url.deletingPathExtension().lastPathComponent,
-                             date: memo?.date ?? created, size: info.fileSize ?? 0, modified: modified)
-        }.sorted { ($0.date, $0.url.path) > ($1.date, $1.url.path) }
+        let memos = voiceMemos ? memoMetadata(in: folder) : nil
+        let localFiles = Dictionary(uniqueKeysWithValues: files.map { ($0.lastPathComponent, $0) })
+
+        func recording(file: URL?, memo: Memo?) -> Recording? {
+            var audio: URL?
+            var identity: String?
+            var created = Date.distantPast
+            var modified = Date.distantPast
+            var size = 0
+            if let file, let info = try? file.resourceValues(forKeys: keys),
+               info.isRegularFile == true, info.isSymbolicLink != true {
+                audio = file
+                created = info.creationDate ?? .distantPast
+                modified = info.contentModificationDate ?? created
+                size = info.fileSize ?? 0
+                var statInfo = stat()
+                identity = stat(file.path, &statInfo) == 0
+                    ? "\(statInfo.st_dev)-\(statInfo.st_ino)-\(created.timeIntervalSinceReferenceDate)" : file.path
+            }
+            guard let id = memo?.id ?? identity else { return nil }
+            let filename = memo?.filename ?? audio?.lastPathComponent
+            let title = memo?.title ?? filename.map { ($0 as NSString).deletingPathExtension } ?? "未命名录音"
+            return Recording(id: id, url: audio, title: title, date: memo?.date ?? created,
+                             size: size, modified: modified, fileIdentity: identity, isFromWatch: memo?.isFromWatch ?? false)
+        }
+
+        let result: [Recording]
+        if let memos {
+            result = memos.compactMap { memo in
+                recording(file: memo.filename.flatMap { localFiles[$0] }, memo: memo)
+            }
+        } else {
+            result = files.filter { formats.contains($0.pathExtension.lowercased()) }
+                .compactMap { recording(file: $0, memo: nil) }
+        }
+        return result.sorted { ($0.date, $0.id) > ($1.date, $1.id) }
     }
 
     private struct Memo {
+        let id: String
+        let filename: String?
         let title: String?
         let date: Date?
-        let deleted: Bool
+        let isFromWatch: Bool
     }
 
-    // Voice Memos uses a private schema. Only query known columns that exist on this Mac.
-    private static func memoMetadata(in folder: URL) -> [String: Memo] {
+    // Return nil for an unreadable/unsupported schema, [] for a genuinely empty collection.
+    private static func memoMetadata(in folder: URL) -> [Memo]? {
         var db: OpaquePointer?
         let path = folder.appending(path: "CloudRecordings.db").path
-        guard FileManager.default.fileExists(atPath: path) else { return [:] }
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
         let opened = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
         defer { sqlite3_close(db) }
-        guard opened == SQLITE_OK else { return [:] }
+        guard opened == SQLITE_OK else { return nil }
+        sqlite3_busy_timeout(db, 300)
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "PRAGMA table_info(ZCLOUDRECORDING)", -1, &statement, nil) == SQLITE_OK else { return [:] }
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(ZCLOUDRECORDING)", -1, &statement, nil) == SQLITE_OK else { return nil }
         var columns = Set<String>()
         while sqlite3_step(statement) == SQLITE_ROW {
             columns.insert(String(cString: sqlite3_column_text(statement, 1)).uppercased())
         }
         sqlite3_finalize(statement)
-        guard columns.contains("ZPATH") else { return [:] }
+        guard columns.contains("ZPATH") else { return nil }
         let titles = ["ZCUSTOMLABELFORSORTING", "ZENCRYPTEDTITLE", "ZCUSTOMLABEL"].filter(columns.contains)
         let title = (titles.map { "NULLIF(\($0), '')" } + ["NULL"]).joined(separator: ", ")
         let date = columns.contains("ZDATE") ? "ZDATE" : "NULL"
-        let deleted = columns.contains("ZEVICTIONDATE") ? "ZEVICTIONDATE IS NOT NULL AND ZEVICTIONDATE > 0" : "0"
-        let sql = "SELECT ZPATH, \(titles.isEmpty ? "NULL" : "COALESCE(\(title))"), \(date), \(deleted) FROM ZCLOUDRECORDING"
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [:] }
+        // macOS 26 Voice Memos' All Recordings and CapturedOnWatch smart-folder predicates.
+        let playable = columns.contains("ZFLAGS") ? "(ZFLAGS & 6) != 0" : "1"
+        let active = columns.contains("ZEVICTIONDATE") ? "ZEVICTIONDATE IS NULL" : "1"
+        let watch = columns.contains("ZSHAREDFLAGS") ? "(ZSHAREDFLAGS & 64) != 0" : "0"
+        let sql = """
+            SELECT ROWID, ZPATH, \(titles.isEmpty ? "NULL" : "COALESCE(\(title))"), \(date), \(watch)
+            FROM ZCLOUDRECORDING WHERE \(active) AND \(playable)
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }
-        var result: [String: Memo] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let path = sqlite3_column_text(statement, 0) else { continue }
-            let name = (String(cString: path) as NSString).lastPathComponent
-            let title = sqlite3_column_text(statement, 1).map { String(cString: $0) }
-            let date = sqlite3_column_type(statement, 2) == SQLITE_NULL ? nil :
-                Date(timeIntervalSinceReferenceDate: sqlite3_column_double(statement, 2))
-            result[name] = Memo(title: title, date: date, deleted: sqlite3_column_int(statement, 3) != 0)
+        var result: [Memo] = []
+        var status = sqlite3_step(statement)
+        while status == SQLITE_ROW {
+            let path = sqlite3_column_text(statement, 1).map { String(cString: $0) }
+            let filename = path.flatMap { $0.isEmpty ? nil : ($0 as NSString).lastPathComponent }
+            let title = sqlite3_column_text(statement, 2).map { String(cString: $0) }
+            let date = sqlite3_column_type(statement, 3) == SQLITE_NULL ? nil :
+                Date(timeIntervalSinceReferenceDate: sqlite3_column_double(statement, 3))
+            result.append(Memo(id: "voice-memo-\(sqlite3_column_int64(statement, 0))", filename: filename,
+                               title: title, date: date, isFromWatch: sqlite3_column_int(statement, 4) != 0))
+            status = sqlite3_step(statement)
         }
-        return result
+        return status == SQLITE_DONE ? result : nil
     }
 }
 

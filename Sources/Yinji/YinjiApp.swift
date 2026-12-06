@@ -18,13 +18,16 @@ struct LibraryView: View {
     @State private var recordings: [Recording] = []
     @State private var selected: Recording.ID?
     @State private var query = ""
+    @State private var watchOnly = false
     @State private var issue: String?
     @State private var loading = false
 
     private var isVoiceMemos: Bool { path == Library.voiceMemos.path }
     private var sourceName: String { isVoiceMemos ? "语音备忘录" : URL(filePath: path).lastPathComponent }
     private var filtered: [Recording] {
-        query.isEmpty ? recordings : recordings.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        recordings.filter {
+            (!watchOnly || $0.isFromWatch) && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query))
+        }
     }
 
     var body: some View {
@@ -45,10 +48,23 @@ struct LibraryView: View {
                     .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("录音来源")
                 }.padding(16)
                 Divider()
+                if isVoiceMemos && issue == nil {
+                    VStack(spacing: 3) {
+                        collectionButton("所有录音", icon: "waveform", count: recordings.count, watch: false)
+                        collectionButton("Apple Watch 录音", icon: "applewatch", count: recordings.filter(\.isFromWatch).count, watch: true)
+                    }.padding(8)
+                    Divider()
+                }
                 List(selection: $selected) {
                     ForEach(filtered) { item in
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(item.title).lineLimit(2).fontWeight(.medium)
+                            HStack {
+                                Text(item.title).lineLimit(2).fontWeight(.medium)
+                                if item.url == nil {
+                                    Image(systemName: "icloud").foregroundStyle(.secondary)
+                                        .accessibilityLabel("音频尚未就绪")
+                                }
+                            }
                             Text(item.date.formatted(date: .abbreviated, time: .shortened))
                                 .font(.caption).foregroundStyle(.secondary)
                         }.padding(.vertical, 4).tag(item.id)
@@ -56,7 +72,7 @@ struct LibraryView: View {
                 }
                 .searchable(text: $query, placement: .sidebar, prompt: "搜索录音")
                 Divider()
-                Label("\(recordings.count) 条录音", systemImage: "waveform")
+                Label("\(filtered.count) 条录音", systemImage: "waveform")
                     .font(.caption).foregroundStyle(.secondary).padding(12)
             }.navigationSplitViewColumnWidth(min: 220, ideal: 265, max: 350)
         } detail: {
@@ -68,7 +84,18 @@ struct LibraryView: View {
                     Button("选择文件夹…") { pickFolder() }
                 }
             } else if let item = filtered.first(where: { $0.id == selected }) {
-                RecordingView(recording: item).id(item.revision)
+                if item.url != nil {
+                    RecordingView(recording: item).id(item.revision)
+                } else {
+                    ContentUnavailableView {
+                        Label(item.title, systemImage: "icloud")
+                    } description: {
+                        Text("本机尚无可读取的音频。请在语音备忘录中打开这条录音，下载完成后音记会自动刷新。")
+                    }
+                }
+            } else if !recordings.isEmpty && filtered.isEmpty {
+                ContentUnavailableView(query.isEmpty ? "没有 Apple Watch 录音" : "没有匹配的录音",
+                                       systemImage: query.isEmpty ? "applewatch" : "magnifyingglass")
             } else if loading && recordings.isEmpty {
                 ProgressView("读取录音列表…")
             } else {
@@ -86,6 +113,9 @@ struct LibraryView: View {
                 }
             }
         }
+        .onChange(of: filtered.map(\.id)) { _, ids in
+            if selected.map(ids.contains) != true { selected = ids.first }
+        }
         .task(id: refreshID) {
             guard !path.isEmpty else { return }
             loading = true
@@ -97,7 +127,6 @@ struct LibraryView: View {
                     try Task.checkCancellation()
                     issue = nil
                     recordings = next
-                    if !next.contains(where: { $0.id == selected }) { selected = next.first?.id }
                     loading = false
                     try await Task.sleep(for: .seconds(4))
                 } catch {
@@ -112,9 +141,29 @@ struct LibraryView: View {
         }
     }
 
+    private func collectionButton(_ title: String, icon: String, count: Int, watch: Bool) -> some View {
+        Button {
+            watchOnly = watch
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: icon).frame(width: 20)
+                Text(title)
+                Spacer()
+                Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .background(watchOnly == watch ? Color.accentColor.opacity(0.13) : .clear,
+                        in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityLabel(title).accessibilityValue("\(count) 条")
+            .accessibilityAddTraits(watchOnly == watch ? [.isSelected] : [])
+    }
+
     private func choose(_ url: URL) {
         path = url.standardizedFileURL.path
         query = ""
+        watchOnly = false
         issue = nil
         selected = nil
         recordings = []
@@ -147,7 +196,7 @@ private struct RecordingView: View {
                 Text(recording.date.formatted(date: .long, time: .shortened)).foregroundStyle(.secondary).font(.callout)
                 Text(recording.title).font(.system(size: 30, weight: .semibold)).lineLimit(2).textSelection(.enabled)
             }
-            AudioPlayerView(url: recording.url)
+            if let url = recording.url { AudioPlayerView(url: url) }
             Divider()
             HStack {
                 Text("AI 摘要").font(.title3.bold())

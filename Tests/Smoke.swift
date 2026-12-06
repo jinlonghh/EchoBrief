@@ -41,7 +41,40 @@ func libraryTracksRenamesAndMemoTitles() throws {
     try check(sqlite3_exec(db, "UPDATE ZCLOUDRECORDING SET ZENCRYPTEDTITLE='例会';", nil, nil, nil) == SQLITE_OK)
     try check(try Library.scan(dir, voiceMemos: true).only?.title == "例会")
     try FileManager.default.removeItem(at: renamed)
-    try check(try Library.scan(dir, voiceMemos: true).isEmpty)
+    try check(try Library.scan(dir, voiceMemos: true).only?.id == memo.id)
+    try check(try Library.scan(dir, voiceMemos: true).only?.url == nil)
+}
+
+// A Watch recording is part of both collections. Its synchronized origin may be
+// the only available metadata while the audio is still on another device.
+func voiceMemoCollections() throws {
+    let dir = try temporaryFolder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appending(path: "local.m4a")
+    try Data([1]).write(to: file)
+    let previous = try require(Library.scan(dir, voiceMemos: false).only)
+    var db: OpaquePointer?
+    try check(sqlite3_open(dir.appending(path: "CloudRecordings.db").path, &db) == SQLITE_OK)
+    defer { sqlite3_close(db) }
+    let setup = """
+        CREATE TABLE ZCLOUDRECORDING (ZPATH TEXT, ZCUSTOMLABEL TEXT, ZFLAGS INTEGER, ZSHAREDFLAGS INTEGER, ZEVICTIONDATE REAL);
+        INSERT INTO ZCLOUDRECORDING VALUES
+            ('local.m4a', 'Local', 66, 0, NULL),
+            ('watch.m4a', 'Watch', 4, 65, NULL),
+            (NULL, 'Pending', 2, NULL, NULL),
+            ('deleted.m4a', 'Deleted', 4, 64, 0),
+            (NULL, 'Not playable', 1, 64, NULL);
+        """
+    try check(sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK)
+    let first = try Library.scan(dir, voiceMemos: true)
+    try check(first.count == 3)
+    let watch = try require(first.filter(\.isFromWatch).only)
+    try check(watch.title == "Watch" && watch.url == nil)
+    try check(first.first { $0.title == "Local" }?.revision == previous.revision)
+    try Data([2]).write(to: dir.appending(path: "watch.m4a"))
+    let downloaded = try require(Library.scan(dir, voiceMemos: true).filter(\.isFromWatch).only)
+    try check(downloaded.id == watch.id && downloaded.url?.lastPathComponent == "watch.m4a")
+    try check(try Library.scan(dir, voiceMemos: false).allSatisfy { !$0.isFromWatch })
 }
 
 private extension Array {
@@ -97,7 +130,7 @@ func summarizeSyntheticRecording() async throws {
     _ = try await CLI.run(URL(filePath: "/usr/bin/say"), ["-v", "Tingting", "-o", "sample.aiff",
         "明天下午三点去图书馆参加读书会。请记得带上那本蓝色的书。"], in: dir)
     _ = try await CLI.run(URL(filePath: "/usr/bin/afconvert"), ["-f", "m4af", "-d", "aac", "sample.aiff", audio.path], in: dir)
-    let recording = try require(Library.scan(dir, voiceMemos: false).first { $0.url.lastPathComponent == "test.m4a" })
+    let recording = try require(Library.scan(dir, voiceMemos: false).first { $0.url?.lastPathComponent == "test.m4a" })
     let cache = try Notes.directory(for: recording)
     defer { try? FileManager.default.removeItem(at: cache) }
     let summary = try await Notes.summarize(recording: recording, agent: agent, executable: executable,
@@ -119,6 +152,7 @@ enum Smoke {
 
     static func verify() async throws {
         try libraryTracksRenamesAndMemoTitles()
+        try voiceMemoCollections()
         try await cliPropagatesFailureAndTimeout()
         try await kimiReceivesTranscript()
         if ProcessInfo.processInfo.environment["YINJI_TEST_AGENT"] != nil {

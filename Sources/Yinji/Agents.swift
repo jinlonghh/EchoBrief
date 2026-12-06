@@ -104,6 +104,7 @@ enum Notes {
 
     static func summarize(recording: Recording, agent: Agent, executable: URL, language: String, model: String = "",
                           progress: @Sendable (String) async -> Void) async throws -> String {
+        guard let source = recording.url else { throw YinjiError("音频尚未下载到本机。") }
         let cache = try directory(for: recording)
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appending(path: "yinji-\(UUID().uuidString)")
@@ -113,14 +114,14 @@ enum Notes {
         var response: String
         switch agent {
         case .agy:
-            let ext = recording.url.pathExtension.lowercased()
-            let convert = ["aif", "aiff", "caf"].contains(ext)
+            let ext = source.pathExtension.lowercased()
+            let convert = !["wav", "mp3", "m4a", "aac", "flac", "opus", "ogg"].contains(ext)
             let audio = work.appending(path: "recording.\(convert ? "wav" : ext)")
             if convert {
                 _ = try await CLI.run(URL(filePath: "/usr/bin/afconvert"),
-                                      ["-f", "WAVE", "-d", "LEI16", recording.url.path, audio.path], in: work)
+                                      ["-f", "WAVE", "-d", "LEI16", source.path, audio.path], in: work)
             } else {
-                try fm.copyItem(at: recording.url, to: audio)
+                try fm.copyItem(at: source, to: audio)
             }
             await progress("agy 正在听取录音…")
             let prompt = "仅用内置 read_file 读取 \(audio.lastPathComponent) 的音频。无法读取时请报告错误。\n" + instruction
@@ -138,7 +139,7 @@ enum Notes {
                 transcript = existing
             } else {
                 await progress("正在本机转写录音…")
-                transcript = try await transcribe(recording.url, language: language)
+                transcript = try await transcribe(source, language: language)
                 try Task.checkCancellation()
                 try transcript.write(to: transcriptURL, atomically: true, encoding: .utf8)
             }
